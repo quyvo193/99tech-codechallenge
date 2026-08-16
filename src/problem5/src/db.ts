@@ -15,9 +15,24 @@ const SCHEMA = `
     updated_at TEXT NOT NULL
   );
 
-  CREATE INDEX IF NOT EXISTS idx_products_category ON products (category);
-  CREATE INDEX IF NOT EXISTS idx_products_created_at ON products (created_at);
-  CREATE INDEX IF NOT EXISTS idx_products_price ON products (price);
+  -- One index per (filter, sort column) pair the list endpoint can produce.
+  --
+  -- Each ends in id because every list query tie-breaks on it, and SQLite can
+  -- only walk an index instead of sorting when the ORDER BY is a prefix of
+  -- one. Single-column indexes on category, created_at and price were not
+  -- enough: they left the tie-break to a temp B-tree, which made a deep offset
+  -- sort the whole table on every request -- 33ms at 100k rows, against 1.4ms
+  -- now.
+  --
+  -- The three category-prefixed indexes cover filtered lists; the three
+  -- without cover unfiltered ones. category alone needs no index of its own,
+  -- being a prefix of the first three.
+  CREATE INDEX IF NOT EXISTS idx_products_created_at_id ON products (created_at, id);
+  CREATE INDEX IF NOT EXISTS idx_products_price_id ON products (price, id);
+  CREATE INDEX IF NOT EXISTS idx_products_name_id ON products (name, id);
+  CREATE INDEX IF NOT EXISTS idx_products_cat_created_at_id ON products (category, created_at, id);
+  CREATE INDEX IF NOT EXISTS idx_products_cat_price_id ON products (category, price, id);
+  CREATE INDEX IF NOT EXISTS idx_products_cat_name_id ON products (category, name, id);
 `;
 
 /**

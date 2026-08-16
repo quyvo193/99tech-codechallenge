@@ -132,15 +132,23 @@ export function createProductRepository(db: Db): ProductRepository {
   // contradict the rows returned alongside it.
   const listInTransaction = db.transaction((query: ListProductsQuery): ProductPage => {
     const { where, params } = buildFilters(query);
-    const orderBy = `${SORT_COLUMNS[query.sortBy]} ${query.order === 'asc' ? 'ASC' : 'DESC'}`;
+    const direction = query.order === 'asc' ? 'ASC' : 'DESC';
 
     // `id` as the final sort key: without it, rows sharing a price or a
     // timestamp come back in an order SQLite is free to vary between calls,
     // which makes paging through them skip and repeat records.
+    //
+    // It tie-breaks in the *same* direction as the sort column, not always
+    // ascending. Either is a total order and so equally stable, but a mixed
+    // pair like `price DESC, id ASC` matches no index, so SQLite sorts the
+    // whole result set in a temp B-tree instead of walking the index. Keeping
+    // the directions aligned is what lets one index serve both orders.
+    const orderBy = `${SORT_COLUMNS[query.sortBy]} ${direction}, id ${direction}`;
+
     const rows = db
       .prepare(
         `SELECT * FROM products ${where}
-         ORDER BY ${orderBy}, id ASC
+         ORDER BY ${orderBy}
          LIMIT :limit OFFSET :offset`,
       )
       .all({ ...params, limit: query.limit, offset: query.offset }) as ProductRow[];
