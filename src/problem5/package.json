@@ -12,7 +12,8 @@
     "test:watch": "node --import tsx --test --watch \"src/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
-    "format": "prettier --write ."
+    "format": "prettier --write .",
+    "bench": "node --import tsx scripts/bench.ts"
   },
   "dependencies": {
     "better-sqlite3": "^11.3.0",

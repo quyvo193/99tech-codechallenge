@@ -21,8 +21,9 @@ export default tseslint.config(
     },
   },
   {
-    // config.ts reports why startup failed before a logger exists.
-    files: ['src/config.ts'],
+    // config.ts reports why startup failed before a logger exists, and the
+    // scripts are command-line tools whose output is the point.
+    files: ['src/config.ts', 'scripts/**'],
     rules: { 'no-console': 'off' },
   },
   prettier,
