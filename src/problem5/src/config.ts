@@ -11,6 +11,9 @@ const envSchema = z.object({
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
   RATE_LIMIT_MAX: z.coerce.number().int().positive().default(100),
   SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+  // Longer than a typical load balancer's 60s idle timeout, so the proxy is
+  // always the side that closes a connection first.
+  KEEP_ALIVE_TIMEOUT_MS: z.coerce.number().int().positive().default(65_000),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -50,4 +53,5 @@ export const config = {
           .filter(Boolean),
   rateLimit: { windowMs: env.RATE_LIMIT_WINDOW_MS, max: env.RATE_LIMIT_MAX },
   shutdownTimeoutMs: env.SHUTDOWN_TIMEOUT_MS,
+  keepAliveTimeoutMs: env.KEEP_ALIVE_TIMEOUT_MS,
 } satisfies AppConfig & Record<string, unknown>;

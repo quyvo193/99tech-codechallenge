@@ -13,6 +13,15 @@ const server = app.listen(config.port, () => {
   logger.info({ port: config.port, database: config.databaseFile }, 'Server listening');
 });
 
+// Node closes an idle keep-alive connection after 5s by default. Load
+// balancers usually hold theirs for 60s, so the proxy keeps reusing a socket
+// the server has just closed and the race surfaces as intermittent 502s that
+// no application log explains. The server's timeout has to be the longer of
+// the two; `headersTimeout` must in turn exceed it, or it fires first and
+// undoes the setting.
+server.keepAliveTimeout = config.keepAliveTimeoutMs;
+server.headersTimeout = config.keepAliveTimeoutMs + 5_000;
+
 let shuttingDown = false;
 
 /**
