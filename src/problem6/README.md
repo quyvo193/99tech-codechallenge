@@ -53,15 +53,20 @@ flowchart LR
     ACT -->|2 - completion token| UI
     UI -->|3 - POST /scores/actions| AUTH --> SCORE
     SCORE -->|4 - write event and total| PG
-    SCORE -->|5 - ZADD, read top 10| REDIS
-    SCORE -->|6 - publish if top 10 changed| REDIS
+    SCORE -->|5 - ZADD, ZREVRANK| REDIS
+    SCORE -->|6 - recompute top 10 if changed| PG
+    SCORE -->|6b - cache and publish| REDIS
     REDIS -->|7 - fan-out to every instance| STREAM
     STREAM -->|8 - scoreboard event| UI
 ```
 
 The API service runs as N stateless instances behind a load balancer. A client's SSE connection lands on one instance, but a score can be written on any instance, so update notifications travel between instances over Redis pub/sub.
 
-PostgreSQL is the source of truth. Redis holds a derived sorted set used for ranking and top-10 reads; it can be rebuilt from PostgreSQL at any time.
+PostgreSQL is the source of truth, and the only place the board is ordered.
+Redis holds a derived sorted set used for ranking and change detection, plus a
+cache of the rendered board; everything in it can be rebuilt from PostgreSQL at
+any time. See [Ordering and ties](#ordering-and-ties) for why the split falls
+there.
 
 ## Authorisation model
 
@@ -112,6 +117,28 @@ Rules:
 | Audit trail | Every event in `score_events`, immutable | Enables reversal |
 | Admin reversal | Internal endpoint writes a compensating event | Score never edited in place |
 
+**Rate limiter algorithm.** Two adjacent fixed-window counters, not a literal
+sliding window log. Each `INCR`s `ratelimit:user:<id>:<minute>` with a 120s
+expiry, and the check weights the previous bucket by how much of it still falls
+inside the trailing 60 seconds:
+
+```
+count = current + previous * (1 - elapsedFractionOfCurrentWindow)
+```
+
+Two integers per user per minute, and one round trip. A true sliding window
+needs a sorted set holding one member per request, which is the accurate answer
+and roughly two orders of magnitude more memory at this write rate; the
+approximation is wrong only at the boundary and only by less than one window's
+worth of burst. Implement it as a Lua script so the read and the increment are
+atomic — done as separate calls, two concurrent requests both read the
+pre-increment value and both pass a limit of one.
+
+**Daily cap.** `INCR dailycap:<userId>:<actionType>:<yyyymmdd>` against
+`action_catalogue.daily_cap`, expiring after 48h. This counter is a fast path
+and may drift if Redis is flushed; `score_events` is authoritative, and the
+reconciliation job rebuilds the day's counters alongside the sorted set.
+
 Transport is HTTPS only; access tokens are short-lived and refreshed by the existing auth flow.
 
 ## Data model
@@ -157,13 +184,48 @@ Redis:
 
 | Key | Type | Purpose |
 | --- | --- | --- |
-| `scoreboard:global` | Sorted set | `member = userId`, `score = total`. Ranking and top-10 reads. |
-| `scoreboard:top10` | String (JSON) | Cached rendered board, TTL 60s, refreshed on change. |
-| `token:jti:<jti>` | String | Single-use marker, `SET NX` with TTL = token TTL + 60s. |
+| `scoreboard:global` | Sorted set | `member = userId`, `score = total`. Change detection and `ZREVRANK`. Not the ordering authority — see below. |
+| `scoreboard:top10` | String (JSON) | The rendered board, `displayName` included. TTL 60s, rewritten whenever the board changes. |
+| `token:jti:<jti>` | String | Single-use marker, `SET NX` with TTL = token TTL + 60s. Deleted if the transaction that followed it rolled back. |
+| `idem:<userId>:<key>` | String (JSON) | Stored response for an `Idempotency-Key`, TTL 24h. Namespaced by user so one caller cannot probe another's keys. |
+| `ratelimit:user:<id>:<minute>` | String | Fixed-window counter, `INCR` + `EXPIRE 120`. Two adjacent buckets are weighted to approximate a sliding window. |
+| `dailycap:<userId>:<actionType>:<yyyymmdd>` | String | Daily cap counter, `INCR` + `EXPIRE 48h`. |
 | `scoreboard:events` | Pub/sub channel | Cross-instance fan-out of board changes. |
-| `ratelimit:user:<id>` | String | Sliding-window counter. |
 
-Ties are broken by the earlier `updated_at`, so a user who reached a score first ranks higher. This must be applied consistently in both the SQL query and the Redis ordering, otherwise the board flickers between sources.
+`displayName` is denormalised into `scoreboard:top10` so a read never joins
+against `users`. A rename must therefore invalidate that key; the reconciliation
+job rewrites it regardless, so a missed invalidation self-corrects within 15
+minutes rather than sticking.
+
+### Ordering and ties
+
+Ties are broken by the earlier `updated_at`, so a user who reached a score first
+ranks higher.
+
+A Redis sorted set cannot express that by itself. A member carries a single
+64-bit float, and there is no room to pack a timestamp beside a `BIGINT` score
+without losing precision in one of them. Rather than approximate it, the two
+stores get different jobs:
+
+- **PostgreSQL is the only place the board is ordered.**
+  `SELECT ... ORDER BY score DESC, updated_at ASC LIMIT 10` against
+  `ix_users_score` is one indexed query, and it runs when the board *changes*,
+  not when it is *read* — reads are served from `scoreboard:top10`.
+- **Redis answers "did anything change?" and "what rank is this user?"**
+  `ZADD` followed by `ZREVRANK` is O(log N) and needs no tie-break to be useful.
+
+One consequence to pass on to the client team: the `rank` returned by
+`POST /scores/actions` comes from `ZREVRANK`, which orders users tied on the
+same score arbitrarily. It can therefore differ from a user's position on the
+rendered board by up to the size of their tie group. For a user at rank 4,271
+that is noise. Exact rank costs a
+`SELECT COUNT(*) WHERE (score, updated_at) > (...)` per request, which is why it
+is not the default.
+
+Do not try to encode the timestamp into the sorted-set score. Schemes like
+`score * 10^k - timestamp` hold only while `score` stays small, and they fail
+silently — the board comes back subtly misordered rather than erroring — the
+first time a user crosses the threshold.
 
 ## API
 
@@ -193,11 +255,33 @@ Response `200`:
 }
 ```
 
-Behaviour:
+Behaviour. The two idempotency mechanisms answer different questions and the
+order they run in is part of the contract:
 
-- Idempotent by `jti`. Replaying the same token returns `409 TOKEN_ALREADY_USED`. It does not silently return the previous result, because a client that legitimately retries has a network-level retry path (below) and a genuine duplicate is a signal worth surfacing.
-- Clients retrying after a timeout should send the same `Idempotency-Key` header; the module stores the response keyed by that header for 24h and replays it, so a lost response does not cost the user their points.
-- `rank` is the user's global rank at the time of the write. Computing it for every request is an extra Redis `ZREVRANK`; it is cheap and the UI wants it.
+1. **`Idempotency-Key`, if the header is present — checked first.** A stored
+   response under `idem:<userId>:<key>` is replayed verbatim with its original
+   status. Before processing, a marker is written with `SET NX`, so a second
+   copy arriving while the first is still in flight gets `409 REQUEST_IN_FLIGHT`
+   instead of both applying. The stored entry carries a hash of the request
+   body: reusing a key with a *different* body is `422
+   IDEMPOTENCY_KEY_REUSED`, never a silently wrong replay. The key is
+   namespaced by the authenticated user so one caller cannot probe another's.
+2. **Completion token verification**, then the single-use `jti` claim.
+3. **A spent token is `409 TOKEN_ALREADY_USED`.** It does not return the
+   previous result, because at that point the module cannot tell an honest
+   retry from a genuine duplicate, and the latter is worth surfacing.
+
+This is why the order matters: a client that times out mid-request and retries
+is sending a token that is already spent. Without an `Idempotency-Key` it gets
+`409` and the user loses points they earned. **`Idempotency-Key` is what makes
+a retry safe, and the client team must treat it as required on every retry**,
+not as an optional extra. Retrying without one is a client bug and `409` is the
+honest answer to it.
+
+`rank` is the user's global rank at the time of the write, from a Redis
+`ZREVRANK`. It is cheap and the UI wants it; see [Ordering and
+ties](#ordering-and-ties) for what it does and does not promise about
+users on equal scores.
 
 ### GET /scoreboard
 
@@ -214,7 +298,10 @@ Public. Returns the current top 10.
 }
 ```
 
-Served from `scoreboard:top10` when warm, otherwise recomputed from Redis and cached. Falls back to PostgreSQL if Redis is unavailable.
+Served from `scoreboard:top10`. On a miss it is recomputed from PostgreSQL —
+the ordering authority, see [Ordering and ties](#ordering-and-ties) — and
+cached for 60s. If Redis is unavailable the same query serves the request
+directly, so this endpoint stays correct with Redis entirely down.
 
 ### GET /scoreboard/stream
 
@@ -250,12 +337,22 @@ data: {"t":"2026-08-15T09:21:28.000Z"}
 | 400 | `INVALID_REQUEST` | Malformed body, or a body field the client is not allowed to set |
 | 401 | `UNAUTHENTICATED` | Missing/invalid access token |
 | 401 | `TOKEN_INVALID` | Completion token fails signature, `aud` or `iss` checks |
+| 401 | `TOKEN_EXPIRED` | Completion token past `exp` |
 | 403 | `TOKEN_SUBJECT_MISMATCH` | Token belongs to another user |
-| 409 | `TOKEN_ALREADY_USED` | Replay |
-| 422 | `TOKEN_EXPIRED` | Token past `exp` |
+| 409 | `TOKEN_ALREADY_USED` | Replay of a spent token |
+| 409 | `REQUEST_IN_FLIGHT` | Same `Idempotency-Key` while the first request is still running |
+| 422 | `IDEMPOTENCY_KEY_REUSED` | Same `Idempotency-Key`, different request body |
 | 422 | `UNKNOWN_ACTION` | Action type not in the catalogue or disabled |
 | 429 | `RATE_LIMITED` | Any rate limit or daily cap |
 | 503 | `SERVICE_UNAVAILABLE` | Datastore unavailable |
+
+`TOKEN_EXPIRED` is `401`, alongside the other completion-token failures. An
+earlier draft had it as `422`, which split one situation across two classes: the
+token is a credential, and every way it can be unacceptable — bad signature,
+wrong audience, too old — is an authentication failure the client resolves the
+same way, by obtaining a new one. `422` is reserved for a request that is
+authenticated and well-formed but asks for something the server will not do,
+which is `UNKNOWN_ACTION` and `IDEMPOTENCY_KEY_REUSED`.
 
 ## Execution flows
 
@@ -274,7 +371,12 @@ sequenceDiagram
     A->>A: Verify completion, resolve action type
     A-->>C: completionToken (single-use, 120s)
 
-    C->>S: POST /scores/actions (Bearer accessToken, completionToken)
+    C->>S: POST /scores/actions (Bearer accessToken, Idempotency-Key, completionToken)
+    S->>R: GET idem:{userId}:{key}
+    alt stored response exists
+        R-->>S: cached response
+        S-->>C: replay original status and body
+    end
     S->>S: Verify access token -> userId
     S->>S: Verify completion token (sig, aud, iss, exp, sub == userId)
     S->>R: SET token:jti:{jti} NX
@@ -288,16 +390,42 @@ sequenceDiagram
         S->>P: INSERT score_events (unique on token_id)
         S->>P: UPDATE users SET score = score + points
         S->>P: COMMIT
-        S->>R: ZADD scoreboard:global {newScore} {userId}
-        S->>R: ZREVRANGE 0 9 -> new top 10
-        alt top 10 changed
-            S->>R: PUBLISH scoreboard:events {top10}
+        alt transaction failed
+            P-->>S: error
+            S->>R: DEL token:jti:{jti}
+            S-->>C: 503 SERVICE_UNAVAILABLE
+        else committed
+            S->>R: ZADD scoreboard:global {newScore} {userId}
+            S->>R: ZREVRANK -> rank
+            S->>P: Recompute top 10 (ORDER BY score DESC, updated_at ASC)
+            alt top 10 changed
+                S->>R: SET scoreboard:top10, PUBLISH scoreboard:events
+            end
+            S->>R: SETEX idem:{userId}:{key} 24h {response}
+            S-->>C: 200 { score, delta, rank, inTop10 }
         end
-        S-->>C: 200 { score, delta, rank, inTop10 }
     end
 ```
 
-The Redis `jti` check happens before the transaction so the common replay case never touches PostgreSQL. If the process dies between the `SET NX` and the commit, the `jti` key expires and the retry succeeds; the unique index catches the case where the commit actually landed.
+The Redis `jti` check runs before the transaction so the common replay case
+never touches PostgreSQL. That ordering creates two failure paths, and an
+implementation must handle both:
+
+- **The transaction fails** — deadlock, statement timeout, lost connection. The
+  `jti` key is already set, so the honest retry a second later is rejected as a
+  replay and the user permanently loses points they earned. The handler
+  **must `DEL token:jti:<jti>` on the error path** before returning `503`. This
+  is the case that is easy to miss, because the happy path and the
+  process-death path both look fine without it.
+- **The process dies between the `SET NX` and the commit.** Nothing is left to
+  run a compensating delete, so the key simply expires on its TTL and a retry
+  after that succeeds. `uq_score_events_token` covers the other side of it: if
+  the commit did land before the process died, the retry hits the unique
+  constraint and is reported as a replay rather than applied a second time.
+
+Redis is the fast path; the unique index is the guarantee. **An implementation
+that relies on the Redis check alone is incorrect** — a Redis flush would let
+every token in flight be spent twice.
 
 ### Live update fan-out
 
@@ -335,7 +463,8 @@ Each instance subscribes to `scoreboard:events` once at startup, not once per co
 
 | Failure | Behaviour |
 | --- | --- |
-| Redis down | Writes still commit to PostgreSQL. `GET /scoreboard` falls back to `SELECT ... ORDER BY score DESC LIMIT 10`. Live updates degrade: clients keep the connection but receive only heartbeats, and the snapshot on reconnect repairs the view. Log `scoreboard.redis_unavailable`. |
+| Redis down | Writes still commit to PostgreSQL. `GET /scoreboard` falls back to `SELECT ... ORDER BY score DESC, updated_at ASC LIMIT 10` — the same query that populates the cache, so the answer is identical, only slower. `POST` responses omit `rank`, since `ZREVRANK` is unavailable and computing it exactly per request is not worth a degraded-mode round trip. Live updates degrade: clients keep the connection but receive only heartbeats, and the snapshot on reconnect repairs the view. Log `scoreboard.redis_unavailable`. |
+| Single-use check unavailable | With Redis down the `jti` fast path is gone, so `uq_score_events_token` becomes the only replay defence. It is sufficient — a duplicate hits the unique violation and is reported as `409` — but every replay now costs a PostgreSQL round trip. Alert on it. |
 | PostgreSQL down | `POST /scores/actions` returns `503`. Reads still served from Redis. |
 | Redis and PostgreSQL disagree | PostgreSQL wins. A reconciliation job rebuilds `scoreboard:global` from `users` every 15 minutes and on startup. |
 | SSE connection dropped | Client reconnects with backoff and receives a fresh snapshot. |
@@ -375,14 +504,18 @@ The implementation is complete when:
 1. A valid completion token increments the score exactly once and returns the new score and rank.
 2. Replaying the same token returns `409` and leaves the score unchanged. Verified with concurrent duplicate requests, not just sequential ones.
 3. A request with a token whose `sub` is another user returns `403` and emits a security event.
-4. A request with an expired token returns `422`.
+4. A request with an expired token returns `401`.
 5. A request carrying `points` or `userId` in the body returns `400`.
-6. Exceeding the per-user rate limit returns `429` with `Retry-After`.
-7. `GET /scoreboard` returns exactly 10 entries ordered by score desc, ties broken by earliest `updated_at`.
+6. Exceeding the per-user rate limit returns `429` with `Retry-After`, and the limiter holds under concurrent requests — two simultaneous calls against a limit of one must not both pass.
+7. `GET /scoreboard` returns exactly 10 entries ordered by score desc, ties broken by earliest `updated_at`. Verified with users deliberately tied on the same score.
 8. A client connected to `/scoreboard/stream` receives a snapshot on connect, and an update within 1s of a change to the top 10 written on a *different* instance.
 9. A score change that does not affect the top 10 produces no `update` event.
 10. With Redis stopped, increments still commit and `GET /scoreboard` still returns correct data.
 11. Killing an instance while clients are connected results in reconnection and a correct board, with no manual intervention.
+12. **A failed transaction releases the `jti`.** With the database made to fail mid-transaction, the request returns `503` and an immediate retry with the same token succeeds. Without the compensating `DEL` this returns `409` and the user silently loses points, which is the defect this criterion exists to catch.
+13. **A retry with the same `Idempotency-Key` replays the original response** rather than returning `409`, and the score moves exactly once. Reusing that key with a different body returns `422`.
+14. **A second request arriving with the same `Idempotency-Key` while the first is still in flight** returns `409 REQUEST_IN_FLIGHT`, and the score moves exactly once.
+15. **A Redis flush mid-flight does not permit a double apply**: replaying a token whose commit already landed is rejected by `uq_score_events_token`, not by the Redis marker.
 
 Load test: 1,000 increments/s with 10,000 open SSE connections for 10 minutes, no connection leak, memory flat.
 
@@ -406,7 +539,7 @@ Deliberately excluded from the first release, listed so the team can plan for th
 
 **Open questions for the product owner**
 
-- Should users be able to hide their name from a public board? This affects whether `displayName` can be cached in Redis or must be joined per read.
+- Should users be able to hide their name from a public board? The design denormalises `displayName` into `scoreboard:top10`; an opt-out turns that into a per-read decision and is much cheaper to accommodate now than after the cache shape is in production.
 - Do points ever expire or decay? A decaying score cannot use a plain running total and would change the data model significantly, so it is worth answering now.
 - What is the intended behaviour when a user is banned — remove from the board, or freeze their score?
 - Is the top 10 global only, or per region/friend group? Per-board keys are cheap to add now and expensive to retrofit.
