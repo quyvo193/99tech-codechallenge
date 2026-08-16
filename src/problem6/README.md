@@ -21,13 +21,13 @@ Out of scope:
 
 ## Terminology
 
-| Term | Meaning |
-| --- | --- |
-| Action | Any user activity the product decides is worth points. Opaque to this module. |
-| Action Service | The backend component that owns and verifies an action. May be another module in the same service. |
-| Completion token | Short-lived, single-use, server-signed proof that a specific user completed a specific action. |
-| Score event | A persisted record of one applied increment. Source of truth for the audit trail. |
-| Scoreboard | The ordered top 10 users by total score. |
+| Term             | Meaning                                                                                            |
+| ---------------- | -------------------------------------------------------------------------------------------------- |
+| Action           | Any user activity the product decides is worth points. Opaque to this module.                      |
+| Action Service   | The backend component that owns and verifies an action. May be another module in the same service. |
+| Completion token | Short-lived, single-use, server-signed proof that a specific user completed a specific action.     |
+| Score event      | A persisted record of one applied increment. Source of truth for the audit trail.                  |
+| Scoreboard       | The ordered top 10 users by total score.                                                           |
 
 ## Architecture
 
@@ -75,12 +75,12 @@ The core requirement is that a user must not be able to raise their own score by
 1. **The caller never sends a score or a delta.** The request carries only a completion token. The point value is resolved server-side from the action type, using a configuration table the client cannot influence.
 2. **The user identity comes from the access token**, i.e. the `sub` claim verified by the auth middleware. A `userId` in the request body is ignored; if present it is rejected as a malformed request.
 3. **The increment is authorised by a completion token** that only a backend component can mint. Two supported issuance paths:
-   - *Server-verified action (preferred).* The Action Service observes the completion itself and mints the token. The client only relays it.
-   - *Client-reported action.* The client calls the Action Service to open an action session before starting; that service applies its own validity rules (session exists, belongs to this user, unused, minimum elapsed time, any gameplay checks) and mints the token on completion. This module trusts the Action Service, not the client.
+   - _Server-verified action (preferred)._ The Action Service observes the completion itself and mints the token. The client only relays it.
+   - _Client-reported action._ The client calls the Action Service to open an action session before starting; that service applies its own validity rules (session exists, belongs to this user, unused, minimum elapsed time, any gameplay checks) and mints the token on completion. This module trusts the Action Service, not the client.
 4. **The token is single-use.** Its `jti` is consumed atomically; a replay is rejected with `409`.
 5. **Every applied increment is written to `score_events`** with the token id, action type, resolved points, resulting total, request id, IP and user agent, so any score can be explained and reversed.
 
-If a future action is fully client-side and unverifiable, that is an Action Service problem, not a scoreboard problem. This module's guarantee is: *no score changes without a token minted by a trusted backend component.*
+If a future action is fully client-side and unverifiable, that is an Action Service problem, not a scoreboard problem. This module's guarantee is: _no score changes without a token minted by a trusted backend component._
 
 ### Completion token
 
@@ -108,14 +108,14 @@ Rules:
 
 ### Defence in depth
 
-| Control | Rule | Response |
-| --- | --- | --- |
-| Rate limit per user | 10 increments / minute, burst 20 | `429` with `Retry-After` |
-| Rate limit per IP | 100 increments / minute | `429` |
-| Daily cap per user | Configurable per action type, e.g. 500 points/day | `429`, security event |
-| Anomaly detection | Async job flags users whose daily gain exceeds the p99 by 3x | Flag for review, no automatic block |
-| Audit trail | Every event in `score_events`, immutable | Enables reversal |
-| Admin reversal | Internal endpoint writes a compensating event | Score never edited in place |
+| Control             | Rule                                                         | Response                            |
+| ------------------- | ------------------------------------------------------------ | ----------------------------------- |
+| Rate limit per user | 10 increments / minute, burst 20                             | `429` with `Retry-After`            |
+| Rate limit per IP   | 100 increments / minute                                      | `429`                               |
+| Daily cap per user  | Configurable per action type, e.g. 500 points/day            | `429`, security event               |
+| Anomaly detection   | Async job flags users whose daily gain exceeds the p99 by 3x | Flag for review, no automatic block |
+| Audit trail         | Every event in `score_events`, immutable                     | Enables reversal                    |
+| Admin reversal      | Internal endpoint writes a compensating event                | Score never edited in place         |
 
 **Rate limiter algorithm.** Two adjacent fixed-window counters, not a literal
 sliding window log. Each `INCR`s `ratelimit:user:<id>:<minute>` with a 120s
@@ -182,15 +182,15 @@ CREATE TABLE action_catalogue (
 
 Redis:
 
-| Key | Type | Purpose |
-| --- | --- | --- |
-| `scoreboard:global` | Sorted set | `member = userId`, `score = total`. Change detection and `ZREVRANK`. Not the ordering authority — see below. |
-| `scoreboard:top10` | String (JSON) | The rendered board, `displayName` included. TTL 60s, rewritten whenever the board changes. |
-| `token:jti:<jti>` | String | Single-use marker, `SET NX` with TTL = token TTL + 60s. Deleted if the transaction that followed it rolled back. |
-| `idem:<userId>:<key>` | String (JSON) | Stored response for an `Idempotency-Key`, TTL 24h. Namespaced by user so one caller cannot probe another's keys. |
-| `ratelimit:user:<id>:<minute>` | String | Fixed-window counter, `INCR` + `EXPIRE 120`. Two adjacent buckets are weighted to approximate a sliding window. |
-| `dailycap:<userId>:<actionType>:<yyyymmdd>` | String | Daily cap counter, `INCR` + `EXPIRE 48h`. |
-| `scoreboard:events` | Pub/sub channel | Cross-instance fan-out of board changes. |
+| Key                                         | Type            | Purpose                                                                                                          |
+| ------------------------------------------- | --------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `scoreboard:global`                         | Sorted set      | `member = userId`, `score = total`. Change detection and `ZREVRANK`. Not the ordering authority — see below.     |
+| `scoreboard:top10`                          | String (JSON)   | The rendered board, `displayName` included. TTL 60s, rewritten whenever the board changes.                       |
+| `token:jti:<jti>`                           | String          | Single-use marker, `SET NX` with TTL = token TTL + 60s. Deleted if the transaction that followed it rolled back. |
+| `idem:<userId>:<key>`                       | String (JSON)   | Stored response for an `Idempotency-Key`, TTL 24h. Namespaced by user so one caller cannot probe another's keys. |
+| `ratelimit:user:<id>:<minute>`              | String          | Fixed-window counter, `INCR` + `EXPIRE 120`. Two adjacent buckets are weighted to approximate a sliding window.  |
+| `dailycap:<userId>:<actionType>:<yyyymmdd>` | String          | Daily cap counter, `INCR` + `EXPIRE 48h`.                                                                        |
+| `scoreboard:events`                         | Pub/sub channel | Cross-instance fan-out of board changes.                                                                         |
 
 `displayName` is denormalised into `scoreboard:top10` so a read never joins
 against `users`. A rename must therefore invalidate that key; the reconciliation
@@ -209,8 +209,8 @@ stores get different jobs:
 
 - **PostgreSQL is the only place the board is ordered.**
   `SELECT ... ORDER BY score DESC, updated_at ASC LIMIT 10` against
-  `ix_users_score` is one indexed query, and it runs when the board *changes*,
-  not when it is *read* — reads are served from `scoreboard:top10`.
+  `ix_users_score` is one indexed query, and it runs when the board _changes_,
+  not when it is _read_ — reads are served from `scoreboard:top10`.
 - **Redis answers "did anything change?" and "what rank is this user?"**
   `ZADD` followed by `ZREVRANK` is O(log N) and needs no tie-break to be useful.
 
@@ -263,8 +263,8 @@ order they run in is part of the contract:
    status. Before processing, a marker is written with `SET NX`, so a second
    copy arriving while the first is still in flight gets `409 REQUEST_IN_FLIGHT`
    instead of both applying. The stored entry carries a hash of the request
-   body: reusing a key with a *different* body is `422
-   IDEMPOTENCY_KEY_REUSED`, never a silently wrong replay. The key is
+   body: reusing a key with a _different_ body is `422
+IDEMPOTENCY_KEY_REUSED`, never a silently wrong replay. The key is
    namespaced by the authenticated user so one caller cannot probe another's.
 2. **Completion token verification**, then the single-use `jti` claim.
 3. **A spent token is `409 TOKEN_ALREADY_USED`.** It does not return the
@@ -329,22 +329,27 @@ data: {"t":"2026-08-15T09:21:28.000Z"}
 ### Error responses
 
 ```json
-{ "error": { "code": "TOKEN_EXPIRED", "message": "Completion token has expired" } }
+{
+  "error": {
+    "code": "TOKEN_EXPIRED",
+    "message": "Completion token has expired"
+  }
+}
 ```
 
-| Status | Code | When |
-| --- | --- | --- |
-| 400 | `INVALID_REQUEST` | Malformed body, or a body field the client is not allowed to set |
-| 401 | `UNAUTHENTICATED` | Missing/invalid access token |
-| 401 | `TOKEN_INVALID` | Completion token fails signature, `aud` or `iss` checks |
-| 401 | `TOKEN_EXPIRED` | Completion token past `exp` |
-| 403 | `TOKEN_SUBJECT_MISMATCH` | Token belongs to another user |
-| 409 | `TOKEN_ALREADY_USED` | Replay of a spent token |
-| 409 | `REQUEST_IN_FLIGHT` | Same `Idempotency-Key` while the first request is still running |
-| 422 | `IDEMPOTENCY_KEY_REUSED` | Same `Idempotency-Key`, different request body |
-| 422 | `UNKNOWN_ACTION` | Action type not in the catalogue or disabled |
-| 429 | `RATE_LIMITED` | Any rate limit or daily cap |
-| 503 | `SERVICE_UNAVAILABLE` | Datastore unavailable |
+| Status | Code                     | When                                                             |
+| ------ | ------------------------ | ---------------------------------------------------------------- |
+| 400    | `INVALID_REQUEST`        | Malformed body, or a body field the client is not allowed to set |
+| 401    | `UNAUTHENTICATED`        | Missing/invalid access token                                     |
+| 401    | `TOKEN_INVALID`          | Completion token fails signature, `aud` or `iss` checks          |
+| 401    | `TOKEN_EXPIRED`          | Completion token past `exp`                                      |
+| 403    | `TOKEN_SUBJECT_MISMATCH` | Token belongs to another user                                    |
+| 409    | `TOKEN_ALREADY_USED`     | Replay of a spent token                                          |
+| 409    | `REQUEST_IN_FLIGHT`      | Same `Idempotency-Key` while the first request is still running  |
+| 422    | `IDEMPOTENCY_KEY_REUSED` | Same `Idempotency-Key`, different request body                   |
+| 422    | `UNKNOWN_ACTION`         | Action type not in the catalogue or disabled                     |
+| 429    | `RATE_LIMITED`           | Any rate limit or daily cap                                      |
+| 503    | `SERVICE_UNAVAILABLE`    | Datastore unavailable                                            |
 
 `TOKEN_EXPIRED` is `401`, alongside the other completion-token failures. An
 earlier draft had it as `422`, which split one situation across two classes: the
@@ -461,25 +466,49 @@ Each instance subscribes to `scoreboard:events` once at startup, not once per co
 
 ### Failure handling
 
-| Failure | Behaviour |
-| --- | --- |
-| Redis down | Writes still commit to PostgreSQL. `GET /scoreboard` falls back to `SELECT ... ORDER BY score DESC, updated_at ASC LIMIT 10` — the same query that populates the cache, so the answer is identical, only slower. `POST` responses omit `rank`, since `ZREVRANK` is unavailable and computing it exactly per request is not worth a degraded-mode round trip. Live updates degrade: clients keep the connection but receive only heartbeats, and the snapshot on reconnect repairs the view. Log `scoreboard.redis_unavailable`. |
-| Single-use check unavailable | With Redis down the `jti` fast path is gone, so `uq_score_events_token` becomes the only replay defence. It is sufficient — a duplicate hits the unique violation and is reported as `409` — but every replay now costs a PostgreSQL round trip. Alert on it. |
-| PostgreSQL down | `POST /scores/actions` returns `503`. Reads still served from Redis. |
-| Redis and PostgreSQL disagree | PostgreSQL wins. A reconciliation job rebuilds `scoreboard:global` from `users` every 15 minutes and on startup. |
-| SSE connection dropped | Client reconnects with backoff and receives a fresh snapshot. |
-| Instance restart | Connections drop, clients reconnect and land on any instance. No state is held in the process beyond the subscriber and the client set. |
+| Failure                       | Behaviour                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Redis down                    | Writes still commit to PostgreSQL. `GET /scoreboard` falls back to `SELECT ... ORDER BY score DESC, updated_at ASC LIMIT 10` — the same query that populates the cache, so the answer is identical, only slower. `POST` responses omit `rank`, since `ZREVRANK` is unavailable and computing it exactly per request is not worth a degraded-mode round trip. Live updates degrade: clients keep the connection but receive only heartbeats, and the snapshot on reconnect repairs the view. Log `scoreboard.redis_unavailable`. |
+| Single-use check unavailable  | With Redis down the `jti` fast path is gone, so `uq_score_events_token` becomes the only replay defence. It is sufficient — a duplicate hits the unique violation and is reported as `409` — but every replay now costs a PostgreSQL round trip. Alert on it.                                                                                                                                                                                                                                                                   |
+| PostgreSQL down               | `POST /scores/actions` returns `503`. Reads still served from Redis.                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Redis and PostgreSQL disagree | PostgreSQL wins. A reconciliation job rebuilds `scoreboard:global` from `users` every 15 minutes and on startup.                                                                                                                                                                                                                                                                                                                                                                                                                |
+| SSE connection dropped        | Client reconnects with backoff and receives a fresh snapshot.                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Instance restart              | Connections drop, clients reconnect and land on any instance. No state is held in the process beyond the subscriber and the client set.                                                                                                                                                                                                                                                                                                                                                                                         |
 
 ## Non-functional requirements
 
-| Requirement | Target |
-| --- | --- |
-| `POST /scores/actions` latency | p95 < 100ms, p99 < 250ms |
-| Scoreboard update visible to clients | < 1s from commit |
-| `GET /scoreboard` latency | p95 < 30ms (cache hit) |
-| Concurrent SSE connections per instance | 10,000 |
-| Write throughput | 1,000 increments/s sustained |
-| Score correctness | No lost or double-applied increment under concurrent writes for the same user |
+The problem statement gives no numbers, so these are assumed. They are stated
+here rather than left implicit because they are what the design is answerable
+to — an architecture with no target cannot be reviewed, only admired.
+
+Assumed scale:
+
+|                               | Assumed                                         |
+| ----------------------------- | ----------------------------------------------- |
+| Registered users              | 1,000,000                                       |
+| Daily active users            | 50,000                                          |
+| Concurrent scoreboard viewers | 100,000 across 10 instances                     |
+| Score increments              | 1,000/s sustained, 3,000/s peak                 |
+| Scoreboard reads              | 5,000/s, almost all served from cache           |
+| Score events retained         | ~90M/year, partitioned by month once it matters |
+
+At a million members the `scoreboard:global` sorted set is roughly 80MB of
+Redis — small enough to keep, large enough that it should not be rebuilt
+casually. Two orders of magnitude smaller in either direction changes the
+design: see the [improvements](#improvements-and-open-questions) for the
+queue at 10x, and note that below ~100 increments/s Redis earns nothing here
+and a single instance querying PostgreSQL directly would do.
+
+Targets:
+
+| Requirement                             | Target                                                                        |
+| --------------------------------------- | ----------------------------------------------------------------------------- |
+| `POST /scores/actions` latency          | p95 < 100ms, p99 < 250ms                                                      |
+| Scoreboard update visible to clients    | < 1s from commit                                                              |
+| `GET /scoreboard` latency               | p95 < 30ms (cache hit)                                                        |
+| Concurrent SSE connections per instance | 10,000                                                                        |
+| Write throughput                        | 1,000 increments/s sustained                                                  |
+| Score correctness                       | No lost or double-applied increment under concurrent writes for the same user |
 
 Concurrency for a single user is handled by the row-level lock from `UPDATE users SET score = score + :points`. Do not read-modify-write in application code.
 
@@ -508,7 +537,7 @@ The implementation is complete when:
 5. A request carrying `points` or `userId` in the body returns `400`.
 6. Exceeding the per-user rate limit returns `429` with `Retry-After`, and the limiter holds under concurrent requests — two simultaneous calls against a limit of one must not both pass.
 7. `GET /scoreboard` returns exactly 10 entries ordered by score desc, ties broken by earliest `updated_at`. Verified with users deliberately tied on the same score.
-8. A client connected to `/scoreboard/stream` receives a snapshot on connect, and an update within 1s of a change to the top 10 written on a *different* instance.
+8. A client connected to `/scoreboard/stream` receives a snapshot on connect, and an update within 1s of a change to the top 10 written on a _different_ instance.
 9. A score change that does not affect the top 10 produces no `update` event.
 10. With Redis stopped, increments still commit and `GET /scoreboard` still returns correct data.
 11. Killing an instance while clients are connected results in reconnection and a correct board, with no manual intervention.
@@ -544,4 +573,4 @@ Deliberately excluded from the first release, listed so the team can plan for th
 - What is the intended behaviour when a user is banned — remove from the board, or freeze their score?
 - Is the top 10 global only, or per region/friend group? Per-board keys are cheap to add now and expensive to retrofit.
 
-**Note on trust.** Requirement 5 says "prevent malicious users from increasing scores without authorisation". This spec makes that true at the API boundary: a score cannot move without a backend-signed, single-use token. It does not make an *unverifiable client-side action* trustworthy — if the Action Service mints tokens on the client's word alone, the API is honest about what it enforces and the cheat has simply moved one hop. Whoever implements the Action Service needs to read this paragraph.
+**Note on trust.** Requirement 5 says "prevent malicious users from increasing scores without authorisation". This spec makes that true at the API boundary: a score cannot move without a backend-signed, single-use token. It does not make an _unverifiable client-side action_ trustworthy — if the Action Service mints tokens on the client's word alone, the API is honest about what it enforces and the cheat has simply moved one hop. Whoever implements the Action Service needs to read this paragraph.
