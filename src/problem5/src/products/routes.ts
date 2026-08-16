@@ -1,45 +1,51 @@
 import { Router } from 'express';
 import { HttpError } from '../middleware/errors';
-import * as products from './repository';
+import type { ProductRepository } from './repository';
 import { createProductSchema, listProductsSchema, updateProductSchema } from './schemas';
 
-export const productsRouter = Router();
+export function createProductsRouter(repository: ProductRepository): Router {
+  const router = Router();
 
-productsRouter.post('/', (req, res) => {
-  const input = createProductSchema.parse(req.body);
+  router.post('/', (req, res) => {
+    const input = createProductSchema.parse(req.body);
 
-  res.status(201).json({ data: products.create(input) });
-});
-
-productsRouter.get('/', (req, res) => {
-  const query = listProductsSchema.parse(req.query);
-  const { items, total } = products.list(query);
-
-  res.json({
-    data: items,
-    meta: { total, limit: query.limit, offset: query.offset },
+    res.status(201).json({ data: repository.create(input) });
   });
-});
 
-productsRouter.get('/:id', (req, res) => {
-  const product = products.findById(req.params.id);
+  router.get('/', (req, res) => {
+    const query = listProductsSchema.parse(req.query);
+    const { items, total } = repository.list(query);
 
-  if (!product) throw new HttpError(404, 'Product not found');
+    res.json({
+      data: items,
+      meta: { total, limit: query.limit, offset: query.offset },
+    });
+  });
 
-  res.json({ data: product });
-});
+  router.get('/:id', (req, res) => {
+    const product = repository.findById(req.params.id);
 
-productsRouter.patch('/:id', (req, res) => {
-  const input = updateProductSchema.parse(req.body);
-  const product = products.update(req.params.id, input);
+    if (!product) throw new HttpError(404, 'PRODUCT_NOT_FOUND', 'Product not found');
 
-  if (!product) throw new HttpError(404, 'Product not found');
+    res.json({ data: product });
+  });
 
-  res.json({ data: product });
-});
+  router.patch('/:id', (req, res) => {
+    const input = updateProductSchema.parse(req.body);
+    const product = repository.update(req.params.id, input);
 
-productsRouter.delete('/:id', (req, res) => {
-  if (!products.remove(req.params.id)) throw new HttpError(404, 'Product not found');
+    if (!product) throw new HttpError(404, 'PRODUCT_NOT_FOUND', 'Product not found');
 
-  res.status(204).send();
-});
+    res.json({ data: product });
+  });
+
+  router.delete('/:id', (req, res) => {
+    if (!repository.remove(req.params.id)) {
+      throw new HttpError(404, 'PRODUCT_NOT_FOUND', 'Product not found');
+    }
+
+    res.status(204).send();
+  });
+
+  return router;
+}

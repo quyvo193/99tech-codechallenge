@@ -1,16 +1,34 @@
-import express from 'express';
+import express, { Express } from 'express';
+import type { Db } from './db';
 import { errorHandler, notFound } from './middleware/errors';
-import { productsRouter } from './products/routes';
+import { createProductsRouter } from './products/routes';
+import type { ProductRepository } from './products/repository';
 
-export const app = express();
+export interface AppDependencies {
+  db: Db;
+  productRepository: ProductRepository;
+}
 
-app.use(express.json());
+export function createApp({ db, productRepository }: AppDependencies): Express {
+  const app = express();
 
-app.get('/health', (_req, res) => {
-  res.json({ status: 'ok' });
-});
+  app.use(express.json());
 
-app.use('/api/products', productsRouter);
+  app.get('/health', (_req, res) => {
+    // Touch the database rather than reporting "ok" for a process that is
+    // running but cannot serve a single request.
+    try {
+      db.prepare('SELECT 1').get();
+      res.json({ status: 'ok', database: 'ok' });
+    } catch {
+      res.status(503).json({ status: 'degraded', database: 'unavailable' });
+    }
+  });
 
-app.use(notFound);
-app.use(errorHandler);
+  app.use('/api/products', createProductsRouter(productRepository));
+
+  app.use(notFound);
+  app.use(errorHandler);
+
+  return app;
+}
