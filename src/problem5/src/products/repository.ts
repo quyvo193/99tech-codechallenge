@@ -35,6 +35,16 @@ const SORT_COLUMNS: Record<ListProductsQuery['sortBy'], string> = {
   name: 'name',
 };
 
+/**
+ * Neutralises the wildcards SQLite's LIKE understands.
+ *
+ * Binding the parameter stops injection but not wildcards: `?name=%` arrives
+ * as the pattern `%%%`, which matches every row, and `_` matches any single
+ * character. Both make the filter quietly return the wrong set. Escaped here
+ * and paired with an explicit ESCAPE clause in the query.
+ */
+const escapeLikePattern = (value: string) => value.replace(/[\\%_]/g, '\\$&');
+
 const toProduct = (row: ProductRow): Product => ({
   id: row.id,
   name: row.name,
@@ -50,8 +60,8 @@ function buildFilters(query: ListProductsQuery) {
   const params: Record<string, unknown> = {};
 
   if (query.name) {
-    clauses.push('name LIKE :name');
-    params.name = `%${query.name}%`;
+    clauses.push("name LIKE :name ESCAPE '\\'");
+    params.name = `%${escapeLikePattern(query.name)}%`;
   }
 
   if (query.category) {
@@ -113,7 +123,10 @@ export function createProductRepository(db: Db): ProductRepository {
     return product;
   }
 
-  function list(query: ListProductsQuery): ProductPage {
+  // The page and its total are two statements describing one answer. In a
+  // transaction they see the same snapshot, so `meta.total` can never
+  // contradict the rows returned alongside it.
+  const listInTransaction = db.transaction((query: ListProductsQuery): ProductPage => {
     const { where, params } = buildFilters(query);
     const orderBy = `${SORT_COLUMNS[query.sortBy]} ${query.order === 'asc' ? 'ASC' : 'DESC'}`;
 
@@ -133,9 +146,15 @@ export function createProductRepository(db: Db): ProductRepository {
     };
 
     return { items: rows.map(toProduct), total };
-  }
+  });
 
-  function update(id: string, input: UpdateProductInput): Product | null {
+  const list = (query: ListProductsQuery): ProductPage => listInTransaction(query);
+
+  // Read-modify-write, so it has to be atomic. It happens to be safe today
+  // because better-sqlite3 is synchronous and Node is single-threaded, but
+  // that is a property of the driver, not of this code: a second process on
+  // the same file, or a swap to an async driver, reintroduces the lost update.
+  const update = db.transaction((id: string, input: UpdateProductInput): Product | null => {
     const current = findById(id);
 
     if (!current) return null;
@@ -152,7 +171,7 @@ export function createProductRepository(db: Db): ProductRepository {
     });
 
     return next;
-  }
+  });
 
   function remove(id: string): boolean {
     return deleteStatement.run(id).changes > 0;
