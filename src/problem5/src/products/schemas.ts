@@ -24,10 +24,16 @@ export const listProductsSchema = z
     limit: z.coerce.number().int().min(1).max(100).default(20),
     offset: z.coerce.number().int().min(0).default(0),
   })
-  .refine((query) => query.maxPrice === undefined || query.minPrice === undefined || query.maxPrice >= query.minPrice, {
-    message: 'maxPrice must be greater than or equal to minPrice',
-    path: ['maxPrice'],
-  });
+  .refine(
+    (query) =>
+      query.maxPrice === undefined ||
+      query.minPrice === undefined ||
+      query.maxPrice >= query.minPrice,
+    {
+      message: 'maxPrice must be greater than or equal to minPrice',
+      path: ['maxPrice'],
+    },
+  );
 
 export type CreateProductInput = z.infer<typeof createProductSchema>;
 export type UpdateProductInput = z.infer<typeof updateProductSchema>;

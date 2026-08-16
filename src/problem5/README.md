@@ -14,10 +14,10 @@ npm install
 cp .env.example .env
 ```
 
-| Variable        | Default          | Description                                        |
-| --------------- | ---------------- | -------------------------------------------------- |
-| `PORT`          | `3000`           | Port the HTTP server listens on                    |
-| `DATABASE_FILE` | `./data/app.db`  | SQLite file, created automatically on first start  |
+| Variable        | Default         | Description                                       |
+| --------------- | --------------- | ------------------------------------------------- |
+| `PORT`          | `3000`          | Port the HTTP server listens on                   |
+| `DATABASE_FILE` | `./data/app.db` | SQLite file, created automatically on first start |
 
 ## Run
 
@@ -45,14 +45,14 @@ The `products` table is created on startup, so no migration step is needed.
 
 ## Endpoints
 
-| Method   | Path                 | Description                     |
-| -------- | -------------------- | ------------------------------- |
-| `GET`    | `/health`            | Health check                    |
-| `POST`   | `/api/products`      | Create a product                |
-| `GET`    | `/api/products`      | List products with filters      |
-| `GET`    | `/api/products/:id`  | Get a single product            |
-| `PATCH`  | `/api/products/:id`  | Update one or more fields       |
-| `DELETE` | `/api/products/:id`  | Delete a product                |
+| Method   | Path                | Description                |
+| -------- | ------------------- | -------------------------- |
+| `GET`    | `/health`           | Health check               |
+| `POST`   | `/api/products`     | Create a product           |
+| `GET`    | `/api/products`     | List products with filters |
+| `GET`    | `/api/products/:id` | Get a single product       |
+| `PATCH`  | `/api/products/:id` | Update one or more fields  |
+| `DELETE` | `/api/products/:id` | Delete a product           |
 
 ### Create
 
@@ -66,16 +66,16 @@ curl -X POST http://localhost:3000/api/products \
 
 ### List
 
-| Query param | Description                                     |
-| ----------- | ----------------------------------------------- |
-| `name`      | Partial, case-insensitive match on the name     |
-| `category`  | Exact match                                     |
-| `minPrice`  | Price greater than or equal to                  |
-| `maxPrice`  | Price less than or equal to                     |
-| `sortBy`    | `createdAt` (default), `price`, `name`          |
-| `order`     | `desc` (default), `asc`                         |
-| `limit`     | 1–100, default `20`                             |
-| `offset`    | Default `0`                                     |
+| Query param | Description                                 |
+| ----------- | ------------------------------------------- |
+| `name`      | Partial, case-insensitive match on the name |
+| `category`  | Exact match                                 |
+| `minPrice`  | Price greater than or equal to              |
+| `maxPrice`  | Price less than or equal to                 |
+| `sortBy`    | `createdAt` (default), `price`, `name`      |
+| `order`     | `desc` (default), `asc`                     |
+| `limit`     | 1–100, default `20`                         |
+| `offset`    | Default `0`                                 |
 
 ```bash
 curl "http://localhost:3000/api/products?category=tech&maxPrice=30&sortBy=price&order=asc"

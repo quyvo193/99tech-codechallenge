@@ -68,10 +68,10 @@ describe('POST /api/products', () => {
     const res = await request(ctx.app).post('/api/products').send({ name: 'Orphan' }).expect(400);
 
     assert.equal(res.body.error.code, 'VALIDATION_ERROR');
-    assert.deepEqual(
-      res.body.error.details.map((d: { field: string }) => d.field).sort(),
-      ['category', 'price'],
-    );
+    assert.deepEqual(res.body.error.details.map((d: { field: string }) => d.field).sort(), [
+      'category',
+      'price',
+    ]);
   });
 
   test('rejects invalid values', async () => {
@@ -169,9 +169,7 @@ describe('GET /api/products', () => {
     await create({ name: 'Mid', price: 50 });
     await create({ name: 'Dear', price: 500 });
 
-    const res = await request(ctx.app)
-      .get('/api/products?minPrice=10&maxPrice=100')
-      .expect(200);
+    const res = await request(ctx.app).get('/api/products?minPrice=10&maxPrice=100').expect(200);
 
     assert.deepEqual(
       res.body.data.map((p: { name: string }) => p.name),
@@ -180,9 +178,7 @@ describe('GET /api/products', () => {
   });
 
   test('rejects an inverted price range', async () => {
-    const res = await request(ctx.app)
-      .get('/api/products?minPrice=50&maxPrice=10')
-      .expect(400);
+    const res = await request(ctx.app).get('/api/products?minPrice=50&maxPrice=10').expect(400);
 
     assert.equal(res.body.error.code, 'VALIDATION_ERROR');
     assert.equal(res.body.error.details[0].field, 'maxPrice');

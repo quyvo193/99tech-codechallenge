@@ -1,4 +1,4 @@
-import { NextFunction, Request, Response } from 'express';
+import { type NextFunction, type Request, type Response } from 'express';
 import { ZodError } from 'zod';
 
 /**
@@ -50,7 +50,9 @@ export function errorHandler(err: unknown, req: Request, res: Response, next: Ne
 
   if (isBodyParserError(err)) {
     if (err.type === 'entity.parse.failed') {
-      return res.status(400).json({ error: { code: 'INVALID_JSON', message: 'Invalid JSON body' } });
+      return res
+        .status(400)
+        .json({ error: { code: 'INVALID_JSON', message: 'Invalid JSON body' } });
     }
 
     if (err.type === 'entity.too.large') {

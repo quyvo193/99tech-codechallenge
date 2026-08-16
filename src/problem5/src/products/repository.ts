@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { Db } from '../db';
-import { CreateProductInput, ListProductsQuery, UpdateProductInput } from './schemas';
+import {
+  type CreateProductInput,
+  type ListProductsQuery,
+  type UpdateProductInput,
+} from './schemas';
 
 export interface Product {
   id: string;
