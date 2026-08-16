@@ -15,9 +15,10 @@ npm run dev             # restarts on change
 
 ```bash
 npm run build && npm start   # compiled
-npm test                     # 35 integration tests
+npm test                     # 52 tests
 npm run typecheck
 npm run lint
+npm run bench                # measures throughput, see Capacity
 ```
 
 The `products` table is created at startup, so there is no migration step.
@@ -28,16 +29,17 @@ Every variable has a default, so an absent `.env` is fine. Values are validated
 at startup and the process **exits rather than starting on a bad one** — a typo
 in `PORT` should not surface later as an unrelated connection failure.
 
-| Variable               | Default         | Description                                                   |
-| ---------------------- | --------------- | ------------------------------------------------------------- |
-| `PORT`                 | `3000`          | HTTP port                                                     |
-| `DATABASE_FILE`        | `./data/app.db` | SQLite file, created with its parent directory on first start |
-| `NODE_ENV`             | `development`   | `development`, `test` or `production`                         |
-| `LOG_LEVEL`            | `info`          | `fatal` … `trace`, or `silent`                                |
-| `CORS_ORIGIN`          | `*`             | Comma-separated allowed origins, or `*`                       |
-| `RATE_LIMIT_WINDOW_MS` | `60000`         | Rate limit window for `/api`                                  |
-| `RATE_LIMIT_MAX`       | `100`           | Requests per window, per IP                                   |
-| `SHUTDOWN_TIMEOUT_MS`  | `10000`         | Grace period for in-flight requests on `SIGTERM`              |
+| Variable                | Default         | Description                                                   |
+| ----------------------- | --------------- | ------------------------------------------------------------- |
+| `PORT`                  | `3000`          | HTTP port                                                     |
+| `DATABASE_FILE`         | `./data/app.db` | SQLite file, created with its parent directory on first start |
+| `NODE_ENV`              | `development`   | `development`, `test` or `production`                         |
+| `LOG_LEVEL`             | `info`          | `fatal` … `trace`, or `silent`                                |
+| `CORS_ORIGIN`           | `*`             | Comma-separated allowed origins, or `*`                       |
+| `RATE_LIMIT_WINDOW_MS`  | `60000`         | Rate limit window for `/api`                                  |
+| `RATE_LIMIT_MAX`        | `100`           | Requests per window, per IP                                   |
+| `SHUTDOWN_TIMEOUT_MS`   | `10000`         | Grace period for in-flight requests on `SIGTERM`              |
+| `KEEP_ALIVE_TIMEOUT_MS` | `65000`         | Idle keep-alive timeout; must exceed the proxy's in front     |
 
 ## Resource
 
@@ -104,7 +106,9 @@ curl "http://localhost:3000/api/products?category=tech&maxPrice=30&sortBy=price&
 
 `meta.total` counts every row matching the filters, not the size of the page.
 Results are ordered by the requested column and then by `id`, so paging over
-rows that share a price or a timestamp cannot skip or repeat records.
+rows that share a price or a timestamp cannot skip or repeat records. The `id`
+tie-break runs in the same direction as the sort, which keeps the ordering a
+single index walk — see [Capacity](#capacity).
 
 ### Update
 
@@ -148,6 +152,53 @@ Every failure returns the same shape. Branch on `code`, which is stable;
 | 429    | `RATE_LIMITED`      | Rate limit exhausted                                        |
 | 500    | `INTERNAL_ERROR`    | Unexpected. Logged in full; the client is told nothing else |
 
+## Capacity
+
+The target is 50 req/s sustained and 200 at peak over roughly 10,000 products,
+which is the assumption recorded in [`ASSUMPTIONS.md`](../../ASSUMPTIONS.md).
+`npm run bench` checks it: it seeds a real database, starts the full app and
+drives it over HTTP, so a reviewer can reproduce the numbers with no external
+load tool.
+
+10,000 rows, concurrency 50, Node 22 on an M3:
+
+| Scenario                        | Service time | Sustained   | Headroom over peak |
+| ------------------------------- | ------------ | ----------- | ------------------ |
+| `GET /products/:id`             | 0.10ms       | 9,041 req/s | 45×                |
+| `GET /products` (page 1)        | 0.15ms       | 5,991 req/s | 30×                |
+| `GET /products` (filter + sort) | 0.17ms       | 5,326 req/s | 27×                |
+| `POST /products`                | 0.15ms       | 4,135 req/s | 21×                |
+| `GET /products` (deep offset)   | 0.26ms       | 3,900 req/s | 20×                |
+| `GET /products?name=…`          | 1.82ms       | 553 req/s   | 2.8×               |
+
+_Service time_ is measured at concurrency 1 and _sustained_ at concurrency 50.
+The gap between them matters more than usual here: `better-sqlite3` is
+synchronous, so a query does not yield and requests queue behind it on one
+thread. Latency under load is close to service time × concurrency, which makes
+service time the only number worth optimising.
+
+**Where it stops.** The name filter is the floor, and the only endpoint whose
+cost grows with the table: 1.8ms per request at 10k rows, 4.8ms at 25k, 22ms at
+100k. `LIKE '%term%'` has a leading wildcard, so no B-tree can help and SQLite
+scans. It becomes the binding constraint at roughly 50,000 products — before
+write throughput or connection count come anywhere near their limits.
+
+The fix at that point is a trigram FTS5 index. I prototyped one and measured it
+**slower** — 4× on selective terms, 6× on common ones, plus 29% on database
+size — because an external-content FTS5 table materialises every matching
+rowid and then looks each row up, while the plain scan stops as soon as it has
+filled a page. It is the right tool at a size where the scan is hopeless and
+the wrong one here, so it is not in the code.
+
+**Indexes.** Every list query ends in `ORDER BY <column> <dir>, id <dir>`, and
+there is one composite index per (filter, sort column) pair to match. Aligning
+the tie-break direction with the sort is what makes them usable: `price DESC,
+id ASC` is a perfectly stable order but matches no index, so SQLite sorted the
+whole result set in a temp B-tree — 33ms per request on a deep offset at 100k
+rows, against 1.4ms once the directions agree. Six tests in
+`repository.test.ts` read the real query plan and fail if that regresses,
+because the HTTP responses are identical either way.
+
 ## Design notes
 
 **Validation at the edge, in one place.** Zod parses every body and query
@@ -173,14 +224,20 @@ in-flight requests and closes the database before exit. `trust proxy` is set to
 one hop: left at the default, every caller looks like the load balancer and the
 rate limiter collapses into a single global bucket, while trusting blindly
 instead lets a client forge `X-Forwarded-For` straight past it.
+`keepAliveTimeout` is raised to 65s for a related reason: Node closes an idle
+connection after 5s, a load balancer holds its own for 60, and the proxy then
+reuses a socket the server has already closed — which surfaces as intermittent
+502s that no application log explains.
 
 ## Structure
 
 ```
+scripts/
+  bench.ts                throughput measurement, no external load tool
 src/
   app.ts                  express app factory and middleware wiring
   config.ts               environment schema and parsed configuration
-  db.ts                   sqlite connection factory and schema
+  db.ts                   sqlite connection factory, schema and indexes
   index.ts                entry point, listener and graceful shutdown
   test-support.ts         in-memory app builder for tests
   middleware/errors.ts    404 and error handling
@@ -188,7 +245,8 @@ src/
     repository.ts         data access
     routes.ts             route handlers
     schemas.ts            zod validation schemas
-    products.test.ts      integration tests
+    products.test.ts      integration tests over HTTP
+    repository.test.ts    query plan and ordering tests
 ```
 
 ## What I would add next
@@ -197,19 +255,22 @@ Left out deliberately to keep the scope to the exercise:
 
 1. **Authentication.** There is none. Every endpoint is public, and the rate
    limit is per IP because there is no user to attribute a request to.
-2. **Cursor pagination.** `offset` is fine for a few thousand rows and degrades
-   past that, since SQLite still walks the rows it skips. A cursor over
-   `(sortColumn, id)` — the ordering is already stable enough for it — would
-   replace it.
-3. **Migrations.** `CREATE TABLE IF NOT EXISTS` at startup cannot express a
+2. **Cursor pagination.** `offset` still walks the rows it skips — 1.4ms at
+   100k rows, which is tolerable, but the cost is linear and a client paging to
+   the end pays it on every page. A cursor over `(sortColumn, id)` removes it,
+   and the ordering is already the total order a cursor needs.
+3. **Indexed name search**, if the catalogue outgrows the ceiling in
+   [Capacity](#capacity). Postgres with a `pg_trgm` GIN index is the honest
+   answer; SQLite's trigram FTS5 measured slower at this size.
+4. **Migrations.** `CREATE TABLE IF NOT EXISTS` at startup cannot express a
    schema change. Anything beyond this exercise needs versioned migrations
    before the first column is altered.
-4. **A service layer.** Routes call the repository directly, which is honest
+5. **A service layer.** Routes call the repository directly, which is honest
    while the handlers are this thin. Once a write spans more than one table or
    has a side effect, that logic needs somewhere to live other than the route.
-5. **Postgres.** SQLite is the right call for a self-contained exercise, but it
+6. **Postgres.** SQLite is the right call for a self-contained exercise, but it
    is a single file: it does not survive more than one instance, and moving to
    it means running a server alongside the app.
-6. **Optimistic concurrency.** Two clients patching the same product both
+7. **Optimistic concurrency.** Two clients patching the same product both
    succeed and the last write wins. An `If-Match` header against a version
    column would let the loser know it lost.
